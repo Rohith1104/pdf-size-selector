@@ -2,6 +2,7 @@ import io
 import re
 from datetime import datetime
 from html import escape
+import os
 from pathlib import Path
 from typing import Dict, List, Set
 
@@ -9,15 +10,15 @@ import pandas as pd
 import pdfplumber
 import streamlit as st
 from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 SIZE_HEADER_HINTS = {"size", "sz", "sizes"}
 CUT_HEADER_HINTS = {"cut", "cut no", "cut number", "cutno", "cutnumber"}
-INTERNAL_COLUMNS = {"_SIZE_", "_CUT_", "_HEADER_META_"}
+INTERNAL_COLUMNS = {"_SIZE_", "_CUT_", "_HEADER_META_", "_STYLE_"}
 SIZE_VALUE_PATTERN = re.compile(
-    r"^(?:XXXS|XXS|XS|S|M|L|XL|XXL|XXXL|2XL|3XL|4XL|5XL|6XL|\d{2,3}|\d{1,3}[A-Z]?)$",
+    r"^(?:XXXS|XXS|XS|S|M|L|XL|XXL|XXXL|2XL|3XL|4XL|5XL|6XL|\d{2,3}|\d{1,3}(?:[A-WYZ])?|\d{1,3}X\d{1,3}(?:[A-WYZ])?)$",
     flags=re.IGNORECASE,
 )
 
@@ -55,7 +56,14 @@ def find_cut_column(headers: List[str]) -> int:
 
 
 def looks_like_size(value: str) -> bool:
-    return bool(SIZE_VALUE_PATTERN.match(value.strip()))
+    return bool(SIZE_VALUE_PATTERN.match(normalize_size_token(value)))
+
+
+def normalize_size_token(value: str) -> str:
+    token = clean_cell(value).upper()
+    token = re.sub(r"\s*[Xx]\s*", "X", token)
+    token = token.rstrip(".")
+    return token
 
 
 def extract_cut_from_page_text(text: str) -> str:
@@ -170,7 +178,7 @@ def extract_from_tables(pdf_bytes: bytes) -> pd.DataFrame:
                     while len(values) < len(header_row):
                         values.append("")
 
-                    size_val = values[size_idx].strip()
+                    size_val = normalize_size_token(values[size_idx])
                     if not looks_like_size(size_val):
                         continue
                     cut_val = page_cut
@@ -183,7 +191,7 @@ def extract_from_tables(pdf_bytes: bytes) -> pd.DataFrame:
                         header_row[i] if header_row[i] else f"Column_{i+1}": values[i]
                         for i in range(len(header_row))
                     }
-                    row_obj["_SIZE_"] = size_val.upper()
+                    row_obj["_SIZE_"] = size_val
                     row_obj["_CUT_"] = cut_val
                     rows.append(row_obj)
 
@@ -198,7 +206,11 @@ def extract_from_tables(pdf_bytes: bytes) -> pd.DataFrame:
 def extract_from_text_fallback(pdf_bytes: bytes) -> pd.DataFrame:
     fallback_rows: List[Dict[str, str]] = []
     row_pattern = re.compile(
-        r"^\s*(\d+)\s+([A-Z0-9]+)\s+([A-Z0-9/_-]+)\s+\S+\s+([A-Z0-9]+)-[A-Z]+\s+(\d+)\s*-\s*(\d+)\s+(\d+)\s*$",
+        r"^\s*(\d+)\s+([A-Z0-9]+)\s+([A-Z0-9/_-]+)\s+\S+\s+([A-Z0-9X]+)-[A-Z]+\s+(\d+)\s*-\s*(\d+)\s+(\d+)\s*$",
+        flags=re.IGNORECASE,
+    )
+    block_row_pattern = re.compile(
+        r"\b(\d{3,4})\s+([A-Z]\d)\s+([A-Z0-9/_-]+)\s+[A-Z0-9]\s+([0-9A-Z]+(?:X[0-9A-Z]+)?(?:-REG)?\.?)\s+(\d+)\s*-\s*(\d+)\s+(\d{1,3})\b",
         flags=re.IGNORECASE,
     )
 
@@ -217,7 +229,7 @@ def extract_from_text_fallback(pdf_bytes: bytes) -> pd.DataFrame:
                     continue
 
                 bundle_no, shade_raw, sticker_raw, size_raw, serial_start, serial_end, qty_raw = match.groups()
-                size_token = size_raw.upper()
+                size_token = normalize_size_token(size_raw)
                 if not looks_like_size(size_token):
                     continue
 
@@ -235,6 +247,28 @@ def extract_from_text_fallback(pdf_bytes: bytes) -> pd.DataFrame:
                     }
                 )
 
+            # Handle multi-column text PDFs where multiple bundle rows are on one line.
+            for match in block_row_pattern.finditer(text):
+                bundle_no, shade_raw, sticker_raw, size_raw, serial_start, serial_end, qty_raw = match.groups()
+                size_token = normalize_size_token(size_raw)
+                base_size = size_token.split("-")[0] if "-REG" in size_token else size_token
+                if not looks_like_size(base_size):
+                    continue
+
+                fallback_rows.append(
+                    {
+                        "Page": str(page_index),
+                        "Bundle#": bundle_no,
+                        "Shade": shade_raw.upper(),
+                        "Sticker Color": sticker_raw.upper(),
+                        "Size": size_token,
+                        "Serial Range": f"{serial_start} - {serial_end}",
+                        "Qty": qty_raw,
+                        "_SIZE_": base_size,
+                        "_CUT_": page_cut,
+                    }
+                )
+
     if not fallback_rows:
         return pd.DataFrame()
 
@@ -244,9 +278,11 @@ def extract_from_text_fallback(pdf_bytes: bytes) -> pd.DataFrame:
 
 
 def extract_pdf_data(pdf_bytes: bytes, source_name: str) -> pd.DataFrame:
-    df = extract_from_tables(pdf_bytes)
-    if df.empty:
-        df = extract_from_text_fallback(pdf_bytes)
+    table_df = extract_from_tables(pdf_bytes)
+    text_df = extract_from_text_fallback(pdf_bytes)
+
+    # Use the richer extraction result; some PDFs yield partial rows from table parsing.
+    df = table_df if len(table_df) >= len(text_df) else text_df
 
     if df.empty:
         return df
@@ -289,7 +325,15 @@ def parse_range_bounds(text: str) -> tuple[int, int]:
     return 0, 0
 
 
-def build_consolidated_output(filtered_df: pd.DataFrame, include_total: bool = True) -> pd.DataFrame:
+def unique_join(values: List[str]) -> str:
+    cleaned = [clean_cell(v) for v in values if clean_cell(v)]
+    uniq = sorted(set(cleaned), key=natural_sort_key)
+    return ", ".join(uniq)
+
+
+def build_consolidated_output(
+    filtered_df: pd.DataFrame, include_total: bool = True, collapse_repeats: bool = True
+) -> pd.DataFrame:
     visible_cols = get_visible_columns(filtered_df)
 
     bundle_col = find_column_by_hints(
@@ -351,17 +395,18 @@ def build_consolidated_output(filtered_df: pd.DataFrame, include_total: bool = T
     ).reset_index(drop=True)
     consolidated = consolidated.drop(columns=["__sort_size", "__sort_cut", "__sort_bundle"])
 
-    prev_size = ""
-    prev_cut = ""
-    for i in range(len(consolidated)):
-        size_i = consolidated.at[i, "Size"]
-        cut_i = consolidated.at[i, "Cut #"]
-        if size_i == prev_size and cut_i == prev_cut:
-            consolidated.at[i, "Size"] = ""
-            consolidated.at[i, "Cut #"] = ""
-        else:
-            prev_size = size_i
-            prev_cut = cut_i
+    if collapse_repeats:
+        prev_size = ""
+        prev_cut = ""
+        for i in range(len(consolidated)):
+            size_i = consolidated.at[i, "Size"]
+            cut_i = consolidated.at[i, "Cut #"]
+            if size_i == prev_size and cut_i == prev_cut:
+                consolidated.at[i, "Size"] = ""
+                consolidated.at[i, "Cut #"] = ""
+            else:
+                prev_size = size_i
+                prev_cut = cut_i
 
     consolidated["Qty"] = pd.to_numeric(consolidated["Qty"], errors="coerce").fillna(0).astype(int)
     if include_total:
@@ -377,6 +422,77 @@ def build_consolidated_output(filtered_df: pd.DataFrame, include_total: bool = T
         }
         consolidated = pd.concat([consolidated, pd.DataFrame([total_row])], ignore_index=True)
     return consolidated[["Size", "Cut #", "Shade", "Sticker Color", "Bundle #", "Serial Range", "Qty"]]
+
+
+def build_pdf_header_values(filtered_df: pd.DataFrame, selected_sizes: List[str]) -> Dict[str, str]:
+    meta_values: List[Dict[str, str]] = []
+    if "_HEADER_META_" in filtered_df.columns:
+        for v in filtered_df["_HEADER_META_"].tolist():
+            if isinstance(v, dict):
+                meta_values.append(v)
+
+    def from_meta(key: str) -> str:
+        return unique_join([str(m.get(key, "")) for m in meta_values])
+
+    po_values: List[str] = []
+    for m in meta_values:
+        raw = str(m.get("po_no", ""))
+        po_values.extend([clean_cell(x) for x in raw.split(",") if clean_cell(x)])
+
+    current = datetime.now().astimezone()
+    current_date = f"{current.month}/{current.day}/{current.year}"
+
+    try:
+        generated_by = os.getlogin()
+    except Exception:
+        generated_by = os.environ.get("USERNAME", "System")
+
+    cuts = sorted(filtered_df["_CUT_"].dropna().astype(str).unique().tolist(), key=natural_sort_key)
+    sizes = sorted([str(s) for s in selected_sizes], key=natural_sort_key)
+
+    so_dates = []
+    for m in meta_values:
+        so_raw = clean_cell(str(m.get("so_date_buy", "")))
+        if so_raw:
+            so_dates.append(so_raw.split("(")[0].strip())
+
+    return {
+        "Facility": from_meta("facility"),
+        "Date": current_date,
+        "Style": from_meta("style"),
+        "Colour": from_meta("color"),
+        "PO(s)": unique_join(po_values),
+        "Selected Sizes": ", ".join(sizes),
+        "Cut No(s)": ", ".join(cuts),
+        "Shrinkages": from_meta("shrinkage"),
+        "Line": from_meta("line_no"),
+        "Season": from_meta("season"),
+        "SO Date": unique_join(so_dates),
+        "Generated By": generated_by,
+    }
+
+
+def build_size_cut_summary(body_df: pd.DataFrame) -> pd.DataFrame:
+    df = body_df.copy()
+    df["Qty"] = pd.to_numeric(df["Qty"], errors="coerce").fillna(0).astype(int)
+    df["Size"] = df["Size"].astype(str)
+    df["Cut #"] = df["Cut #"].astype(str)
+    size_order = sorted(df["Size"].dropna().unique().tolist(), key=natural_sort_key)
+
+    pivot = (
+        df.pivot_table(index="Cut #", columns="Size", values="Qty", aggfunc="sum", fill_value=0)
+        .reindex(columns=size_order, fill_value=0)
+        .reset_index()
+    )
+    pivot = pivot.sort_values(by="Cut #", key=lambda s: s.map(natural_sort_key)).reset_index(drop=True)
+    pivot["Total"] = pivot[size_order].sum(axis=1)
+
+    grand = {"Cut #": "GRAND TOTAL"}
+    for s in size_order:
+        grand[s] = int(pivot[s].sum())
+    grand["Total"] = int(pivot["Total"].sum())
+    pivot = pd.concat([pivot, pd.DataFrame([grand])], ignore_index=True)
+    return pivot
 
 
 def render_consolidated_table(df: pd.DataFrame) -> None:
@@ -448,141 +564,126 @@ def dataframe_to_pdf_bytes(df: pd.DataFrame, title: str = "Selected Size Data") 
 
     doc = SimpleDocTemplate(
         buffer,
-        pagesize=landscape(A4),
-        leftMargin=20,
-        rightMargin=20,
-        topMargin=20,
-        bottomMargin=20,
+        pagesize=A4,
+        leftMargin=18,
+        rightMargin=18,
+        topMargin=18,
+        bottomMargin=18,
     )
     styles = getSampleStyleSheet()
     styles["Normal"].fontSize = 9
-    export_timestamp = format_export_timestamp()
-    hdr_label_style = ParagraphStyle(
-        "HdrLabel",
-        parent=styles["Normal"],
-        fontName="Helvetica",
-        fontSize=8.5,
-        leading=10,
+    styles["Title"].fontName = "Times-Bold"
+    styles["Title"].alignment = 0
+    styles["Normal"].fontName = "Times-Roman"
+    elements = [Paragraph("Size-wise Consolidated Sheet", styles["Title"]), Spacer(1, 8)]
+    available_width = A4[0] - doc.leftMargin - doc.rightMargin
+
+    body_df = build_consolidated_output(df, include_total=False, collapse_repeats=False)
+    selected_sizes = sorted(df["_SIZE_"].dropna().astype(str).unique().tolist(), key=natural_sort_key)
+    header_values = build_pdf_header_values(df, selected_sizes)
+
+    header_order = [
+        "Facility",
+        "Date",
+        "Style",
+        "Colour",
+        "PO(s)",
+        "Selected Sizes",
+        "Cut No(s)",
+        "Shrinkages",
+        "Line",
+        "Season",
+        "SO Date",
+        "Generated By",
+    ]
+
+    hdr_rows: List[List[Paragraph]] = []
+    for idx in range(0, len(header_order), 2):
+        left_key = header_order[idx]
+        right_key = header_order[idx + 1] if idx + 1 < len(header_order) else ""
+        left_val = header_values.get(left_key, "")
+        right_val = header_values.get(right_key, "") if right_key else ""
+        hdr_rows.append(
+            [
+                Paragraph(f"<b>{escape(left_key)}</b>", styles["Normal"]),
+                Paragraph(escape(left_val), styles["Normal"]),
+                Paragraph(f"<b>{escape(right_key)}</b>" if right_key else "", styles["Normal"]),
+                Paragraph(escape(right_val), styles["Normal"]),
+            ]
+        )
+
+    header_table = Table(hdr_rows, colWidths=[72, 205, 72, 206], hAlign="LEFT")
+    header_table.setStyle(
+        TableStyle(
+            [
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#666666")),
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f7f7f7")),
+                ("FONTNAME", (0, 0), (-1, -1), "Times-Roman"),
+                ("FONTNAME", (0, 0), (0, -1), "Times-Bold"),
+                ("FONTNAME", (2, 0), (2, -1), "Times-Bold"),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ("TOPPADDING", (0, 0), (-1, -1), 3),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+            ]
+        )
     )
-    hdr_value_style = ParagraphStyle(
-        "HdrValue",
-        parent=styles["Normal"],
-        fontName="Helvetica-Bold",
-        fontSize=8.5,
-        leading=10,
+    elements.append(header_table)
+    elements.append(Spacer(1, 8))
+
+    body_cols = ["Size", "Cut #", "Bundle #", "Serial Range", "Shade", "Sticker Color", "Qty"]
+    body_display = body_df.rename(columns={"Sticker Color": "Sticker"})[  # type: ignore[call-arg]
+        ["Size", "Cut #", "Bundle #", "Serial Range", "Shade", "Sticker", "Qty"]
+    ]
+    body_data = [list(body_display.columns)] + body_display.astype(str).values.tolist()
+    body_col_widths = [45, 50, 60, 100, 45, 65, 35]
+    body_table = Table(body_data, repeatRows=1, colWidths=body_col_widths, hAlign="LEFT")
+    body_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2b6cb0")),
+                ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                ("FONTNAME", (0, 0), (-1, 0), "Times-Bold"),
+                ("FONTNAME", (0, 1), (-1, -1), "Times-Roman"),
+                ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#8a8a8a")),
+                ("ALIGN", (-1, 1), (-1, -1), "RIGHT"),
+                ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ]
+        )
     )
+    elements.append(body_table)
+    elements.append(Spacer(1, 10))
 
-    elements = [Paragraph(title, styles["Title"]), Spacer(1, 12)]
-
-    if "_SOURCE_FILE_" in df.columns:
-        grouped = list(df.groupby("_SOURCE_FILE_", sort=False))
-    else:
-        grouped = [("SelectedSizes", df)]
-
-    grand_total_qty = 0
-    default_col_widths: List[float] = []
-    for i, (source_name, group) in enumerate(grouped):
-        if group.empty:
-            continue
-
-        header_meta = {}
-        if "_HEADER_META_" in group.columns:
-            header_meta = group.iloc[0]["_HEADER_META_"]  # type: ignore[index]
-        header_meta = header_meta if isinstance(header_meta, dict) else {}
-
-        consolidated = build_consolidated_output(group, include_total=False)
-        grand_total_qty += int(pd.to_numeric(consolidated["Qty"], errors="coerce").fillna(0).sum())
-
-        elements.append(Paragraph("<b>CLASSIC FASHION</b>", styles["Heading2"]))
-        elements.append(Paragraph("APPAREL INDUSTRY LTD.CO.", styles["Normal"]))
-        elements.append(
-            Paragraph(
-                f"<b>Cutting Input Sheet</b> &nbsp;&nbsp; <b>CR# {header_meta.get('cr_no','')}</b> "
-                f"&nbsp;&nbsp; {export_timestamp}",
-                styles["Normal"],
-            )
+    summary_df = build_size_cut_summary(body_df)
+    summary_cols = list(summary_df.columns)
+    summary_data = [summary_cols] + summary_df.astype(str).values.tolist()
+    summary_col_count = len(summary_cols)
+    first_col = 70
+    last_col = 55
+    middle_cols = max(summary_col_count - 2, 1)
+    middle_w = max(32, int((available_width - first_col - last_col) / middle_cols))
+    summary_col_widths = [first_col] + [middle_w] * (summary_col_count - 2) + [last_col]
+    elements.append(Paragraph("<b>SUMMARY SECTION</b>", styles["Heading4"]))
+    summary_table = Table(summary_data, repeatRows=1, colWidths=summary_col_widths, hAlign="LEFT")
+    summary_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e9eef5")),
+                ("FONTNAME", (0, 0), (-1, 0), "Times-Bold"),
+                ("FONTNAME", (0, 1), (-1, -1), "Times-Roman"),
+                ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#7f7f7f")),
+                ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
+                ("FONTNAME", (0, -1), (-1, -1), "Times-Bold"),
+                ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#f5f8fc")),
+                ("FONTSIZE", (0, 0), (-1, -1), 8.5),
+            ]
         )
-        elements.append(Spacer(1, 6))
-
-        def cell(text: str, is_value: bool = False) -> Paragraph:
-            safe = escape(clean_cell(text))
-            return Paragraph(safe, hdr_value_style if is_value else hdr_label_style)
-
-        hdr_rows = [
-            [cell("Facility"), cell(header_meta.get("facility", ""), True), cell("Cut#"), cell(header_meta.get("cut_no", ""), True),
-             cell("Style"), cell(header_meta.get("style", ""), True), cell("Season"), cell(header_meta.get("season", ""), True)],
-            [cell("To Facility"), cell(header_meta.get("to_facility", ""), True), cell("PO#"), cell(header_meta.get("po_no", ""), True),
-             cell(""), cell(""), cell(""), cell("")],
-            [cell("Date"), cell(header_meta.get("date", ""), True), cell("Ply Qty"), cell(header_meta.get("ply_qty", ""), True),
-             cell("Color"), cell(header_meta.get("color", ""), True), cell("SO Date/ Buy"), cell(header_meta.get("so_date_buy", ""), True)],
-            [cell("Shrinkage"), cell(header_meta.get("shrinkage", ""), True), cell("Marker Descr"), cell(header_meta.get("marker_descr", ""), True),
-             cell("Ratio"), cell(header_meta.get("ratio", ""), True), cell("Line#"), cell(header_meta.get("line_no", ""), True)],
-            [cell("Layer Group"), cell(header_meta.get("layer_group", ""), True), cell(""), cell(""), cell(""), cell(""), cell(""), cell("")],
-        ]
-
-        hdr_col_widths = [58, 108, 64, 90, 56, 260, 58, 108]
-        hdr_table = Table(hdr_rows, colWidths=hdr_col_widths)
-        hdr_table.setStyle(
-            TableStyle(
-                [
-                    ("GRID", (0, 0), (-1, -1), 0.6, colors.black),
-                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f2f2f2")),
-                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                    ("LEFTPADDING", (0, 0), (-1, -1), 3),
-                    ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-                    ("TOPPADDING", (0, 0), (-1, -1), 3),
-                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-                ]
-            )
-        )
-        elements.append(hdr_table)
-        elements.append(Spacer(1, 8))
-
-        headers = list(consolidated.columns)
-        data = [headers] + consolidated.astype(str).values.tolist()
-        col_weights = [8, 8, 9, 15, 8, 13, 6]
-        total_w = 802
-        unit = total_w / sum(col_weights)
-        col_widths = [w * unit for w in col_weights]
-        default_col_widths = col_widths
-
-        table = Table(data, repeatRows=1, colWidths=col_widths)
-        table.setStyle(
-            TableStyle(
-                [
-                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#2b6cb0")),
-                    ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-                    ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-                    ("GRID", (0, 0), (-1, -1), 0.45, colors.HexColor("#8a8a8a")),
-                    ("ALIGN", (-1, 1), (-1, -1), "RIGHT"),
-                    ("FONTSIZE", (0, 0), (-1, -1), 9),
-                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                ]
-            )
-        )
-        elements.append(table)
-
-        if i != len(grouped) - 1:
-            elements.append(PageBreak())
-
-    if grouped and default_col_widths:
-        total_table = Table(
-            [["", "", "", "", "GRAND TOTAL", "", str(grand_total_qty)]],
-            colWidths=default_col_widths,
-        )
-        total_table.setStyle(
-            TableStyle(
-                [
-                    ("GRID", (0, 0), (-1, -1), 0.6, colors.HexColor("#7a7a7a")),
-                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#e8eff9")),
-                    ("FONTNAME", (4, 0), (6, 0), "Helvetica-Bold"),
-                    ("ALIGN", (6, 0), (6, 0), "RIGHT"),
-                    ("FONTSIZE", (0, 0), (-1, -1), 9),
-                ]
-            )
-        )
-        elements.append(Spacer(1, 8))
-        elements.append(total_table)
+    )
+    elements.append(summary_table)
+    elements.append(Spacer(1, 12))
+    elements.append(Paragraph("Verification Signature: ________________________________", styles["Normal"]))
 
     doc.build(elements)
     buffer.seek(0)
@@ -851,6 +952,7 @@ def app() -> None:
             if not df.empty:
                 header_meta = extract_header_metadata(pdf_bytes, f.name)
                 df["_HEADER_META_"] = [header_meta] * len(df)
+                df["_STYLE_"] = header_meta.get("style", "")
                 all_frames.append(df)
 
     if not all_frames:
@@ -861,13 +963,17 @@ def app() -> None:
 
     full_df = pd.concat(all_frames, ignore_index=True)
     full_df["_CUT_"] = full_df["_CUT_"].fillna("00").astype(str)
+    full_df["_STYLE_"] = full_df["_STYLE_"].fillna("").astype(str)
     sizes = sorted(full_df["_SIZE_"].dropna().unique().tolist(), key=natural_sort_key)
     cut_numbers = sorted(full_df["_CUT_"].dropna().unique().tolist(), key=natural_sort_key)
+    styles = sorted([s for s in full_df["_STYLE_"].dropna().unique().tolist() if clean_cell(s)])
     size_counts = full_df["_SIZE_"].value_counts().to_dict()
     cut_counts = full_df["_CUT_"].value_counts().to_dict()
+    style_counts = full_df["_STYLE_"].value_counts().to_dict()
 
     st.markdown("<div class='filter-card'>", unsafe_allow_html=True)
     st.markdown("<div class='filter-title'>2. SELECT FILTERS</div>", unsafe_allow_html=True)
+    selected_styles = render_chip_selector("Styles", styles, "selected_styles", style_counts)
     selected_cuts = render_chip_selector("Cut Numbers", cut_numbers, "selected_cuts", cut_counts)
     selected_sizes = render_chip_selector("Sizes", sizes, "selected_sizes", size_counts)
     generate_clicked = st.button("Generate Size-wise Sheet", type="primary")
@@ -880,14 +986,17 @@ def app() -> None:
         st.info("Select your filters and click 'Generate Size-wise Sheet'.")
         return
 
-    # Size selection is mandatory; cut selection is optional.
-    if not selected_sizes:
-        st.warning("Select at least one Size.")
+    # Style and Size selection are mandatory; cut selection is optional.
+    if not selected_styles or not selected_sizes:
+        st.warning("Select at least one Style and one Size.")
         return
 
     cuts_to_apply = selected_cuts if selected_cuts else cut_numbers
+    styles_to_apply = selected_styles if selected_styles else styles
     filtered_df = full_df[
-        (full_df["_SIZE_"].isin(selected_sizes)) & (full_df["_CUT_"].isin(cuts_to_apply))
+        (full_df["_STYLE_"].isin(styles_to_apply))
+        & (full_df["_SIZE_"].isin(selected_sizes))
+        & (full_df["_CUT_"].isin(cuts_to_apply))
     ].copy()
     filtered_df = filtered_df.reset_index(drop=True)
 
@@ -914,27 +1023,16 @@ def app() -> None:
             unsafe_allow_html=True,
         )
 
-    excel_bytes = dataframe_to_excel_bytes(consolidated_df)
     pdf_bytes = dataframe_to_pdf_bytes(filtered_df, title="Consolidated Output")
 
     with right:
-        b1, b2 = st.columns(2)
-        with b1:
-            st.download_button(
-                label="Export Excel",
-                data=excel_bytes,
-                file_name="consolidated_output.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True,
-            )
-        with b2:
-            st.download_button(
-                label="Export PDF",
-                data=pdf_bytes,
-                file_name="consolidated_output.pdf",
-                mime="application/pdf",
-                use_container_width=True,
-            )
+        st.download_button(
+            label="Export PDF",
+            data=pdf_bytes,
+            file_name="consolidated_output.pdf",
+            mime="application/pdf",
+            use_container_width=True,
+        )
 
     render_consolidated_table(consolidated_df)
 
